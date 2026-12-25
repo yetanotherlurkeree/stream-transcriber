@@ -5,15 +5,18 @@ services:
     networks: [web-net]
     environment:
       MISTRAL_API_KEY: ${MISTRAL_API_KEY}
+      TARGET_LANGUAGE: ${TARGET_LANGUAGE:-}
     volumes:
       - ./transcripts:/transcripts
     # Deliberately no restart policy: run only during a service,
     # start and stop it manually or with a host cron/systemd timer.
     restart: "no"
+    # TARGET_LANGUAGE (optional) enables the live translation pane.
     command:
-      - --stream
-      - ${STREAM_URL:?Set STREAM_URL in .env}
-      - --web
+      - sh
+      - -c
+      - |
+        exec python /app/live_transcriber.py --stream "$$STREAM_URL" --web ${TARGET_LANGUAGE:+--translate "$$TARGET_LANGUAGE"}
 
 networks:
   web-net:
