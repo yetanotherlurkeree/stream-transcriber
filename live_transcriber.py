@@ -7,8 +7,9 @@ Two modes:
 
 Add --web to serve a live transcript page on your local network:
   http://<this-machine's-ip>:8765/
-Everyone on the same network can follow the text on their phone as it is
-transcribed.
+
+Add --translate "<language>" to also show a live translation next to the
+transcript, e.g. --translate "English" or --translate "Dutch".
 
 Streams 16-bit mono PCM to Mistral over WebSocket, prints the transcript while
 people speak, serves it to browsers via Server-Sent Events, and saves the
@@ -25,8 +26,10 @@ Notes:
 - For a YouTube live stream, pass the watch page URL; yt-dlp resolves it.
   Direct HLS URLs (https://...m3u8) also work.
 - The API is pay-per-use; check current pricing for
-  voxtral-mini-transcribe-realtime-3.
-- Stop with Ctrl+C; the transcript is saved to transcript_YYYY-MM-DD.txt.
+  voxtral-mini-transcribe-realtime-3 (transcription) and the chat model
+  used for translation.
+- Stop with Ctrl+C; the transcript is saved to transcript_YYYY-MM-DD.txt
+  (and transcript_YYYY-MM-DD.<language>.txt with --translate).
 - Keep the web page on your LAN. If you want it outside your home, put it
   behind a reverse proxy (Caddy/nginx) with authentication instead of
   opening a raw port.
@@ -38,6 +41,7 @@ import datetime
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -53,22 +57,31 @@ from mistralai.client.models import (
 )
 
 MODEL = "voxtral-mini-transcribe-realtime-3"
+TRANSLATE_MODEL = "mistral-small-latest"
 SAMPLE_RATE = 16_000          # 16 kHz, 16-bit mono PCM
 CHUNK_SECONDS = 0.1            # send 100 ms of audio every 100 ms
 CHUNK_BYTES = int(SAMPLE_RATE * CHUNK_SECONDS) * 2  # 16-bit = 2 bytes/sample
 
 WEB_PORT = 8765
 
-# Shared transcript state: every text delta is appended here and pushed to
-# all connected browsers via Server-Sent Events.
+# Shared state: original transcript and (optional) translation. One condition
+# guards both logs; the web server pushes whichever has new text.
 transcript_log: list[str] = []
+translation_log: list[str] = []
 new_text = threading.Condition()
 
 
 def emit(text: str) -> None:
-    """Print a delta and make it available to the web page."""
+    """Make an original-text delta available to the web page."""
     with new_text:
         transcript_log.append(text)
+        new_text.notify_all()
+
+
+def emit_translation(text: str) -> None:
+    """Make translated text available to the web page."""
+    with new_text:
+        translation_log.append(text)
         new_text.notify_all()
 
 
@@ -86,20 +99,30 @@ PAGE = """<!doctype html>
   #status { font-family: sans-serif; font-size: 0.85rem; color: #888;
             margin-bottom: 1rem; }
   #live { color: #b33; font-weight: bold; }
-  #text { font-size: 1.15rem; line-height: 1.7; white-space: pre-wrap; }
+  h2 { font-family: sans-serif; font-size: 0.8rem; color: #888;
+       text-transform: uppercase; letter-spacing: 0.08em; margin: 0; }
+  .pane { font-size: 1.15rem; line-height: 1.7; white-space: pre-wrap;
+          margin: 0 0 1.5rem; }
 </style>
 </head>
 <body>
   <div id="status">connecting...</div>
-  <div id="text"></div>
+  <h2>Transcript</h2>
+  <div id="orig" class="pane"></div>
+  <h2 id="trh" style="display:none">Translation</h2>
+  <div id="tr" class="pane"></div>
 <script>
 const status = document.getElementById('status');
-const text = document.getElementById('text');
+const orig = document.getElementById('orig');
+const tr = document.getElementById('tr');
+const trh = document.getElementById('trh');
 const es = new EventSource('/events');
 es.onopen = () => status.innerHTML = '<span id="live">&#9679; live</span>';
 es.onerror = () => status.textContent = 'disconnected, retrying...';
 es.onmessage = (e) => {
-  text.textContent += JSON.parse(e.data).t;
+  const d = JSON.parse(e.data);
+  if (d.o) orig.textContent += d.o;
+  if (d.t) { trh.style.display = ''; tr.textContent += d.t; }
   window.scrollTo(0, document.body.scrollHeight);
 };
 </script>
@@ -121,22 +144,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
-            sent = 0
+            sent_orig = 0
+            sent_tr = 0
             try:
                 while True:
                     with new_text:
-                        while sent >= len(transcript_log):
+                        while (sent_orig >= len(transcript_log)
+                               and sent_tr >= len(translation_log)):
                             new_text.wait(timeout=15)
-                            if sent >= len(transcript_log):
+                            if (sent_orig >= len(transcript_log)
+                                    and sent_tr >= len(translation_log)):
                                 # periodic keepalive comment
                                 self.wfile.write(b": keepalive\n\n")
                                 self.wfile.flush()
-                        chunk = "".join(transcript_log[sent:])
-                        sent = len(transcript_log)
-                    payload = json.dumps({"t": chunk})
-                    self.wfile.write(
-                        f"data: {payload}\n\n".encode("utf-8")
-                    )
+                        chunk_o = "".join(transcript_log[sent_orig:])
+                        chunk_t = "".join(translation_log[sent_tr:])
+                        sent_orig = len(transcript_log)
+                        sent_tr = len(translation_log)
+                    payload = json.dumps({"o": chunk_o, "t": chunk_t})
+                    self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionError):
                 pass  # browser disconnected
@@ -216,6 +242,78 @@ def make_stream_source(url: str):
     return (ytdlp, ffmpeg), chunks()
 
 
+# -------------------------------------------------------------- translation
+
+SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+MAX_PENDING = 300  # force a split at a word boundary after this many chars
+
+
+class LiveTranslator:
+    """
+    Buffers transcript text, translates complete sentences as they finish
+    (plus any remaining text at the end), and publishes them to the page.
+    """
+
+    def __init__(self, client: Mistral, target_language: str):
+        self.client = client
+        self.lang = target_language
+        self.pending = ""
+        self.tasks: set[asyncio.Task] = set()
+        self.semaphore = asyncio.Semaphore(3)  # limit concurrent requests
+
+    def _drain_sentences(self) -> None:
+        parts = SENTENCE_END.split(self.pending)
+        complete, self.pending = parts[:-1], parts[-1]
+        for sentence in complete:
+            self._spawn(sentence.strip())
+
+    def add(self, text: str) -> None:
+        if not self.lang:
+            return
+        self.pending += text
+        self._drain_sentences()
+        if len(self.pending) > MAX_PENDING:
+            cut = self.pending.rfind(" ", 0, MAX_PENDING)
+            if cut > 0:
+                sentence, self.pending = self.pending[:cut], self.pending[cut:]
+                self._spawn(sentence.strip())
+
+    def _spawn(self, sentence: str) -> None:
+        if not sentence:
+            return
+        task = asyncio.get_event_loop().create_task(self._translate(sentence))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def _translate(self, sentence: str) -> None:
+        async with self.semaphore:
+            try:
+                response = await asyncio.to_thread(
+                    self.client.chat.complete,
+                    model=TRANSLATE_MODEL,
+                    messages=[{
+                        "role": "user",
+                        "content": (
+                            f"Translate the following text to {self.lang}. "
+                            "Output only the translation, nothing else.\n\n"
+                            f"{sentence}"
+                        ),
+                    }],
+                )
+                translated = response.choices[0].message.content or ""
+                emit_translation(translated + " ")
+            except Exception as exc:  # never kill transcription over this
+                print(f"\n[translate error] {exc}", flush=True)
+
+    async def flush(self) -> None:
+        """Translate any remaining partial sentence and await all tasks."""
+        if self.lang:
+            self._spawn(self.pending.strip())
+            self.pending = ""
+        if self.tasks:
+            await asyncio.gather(*self.tasks, return_exceptions=True)
+
+
 # ----------------------------------------------------------------- common
 
 async def main() -> None:
@@ -228,13 +326,21 @@ async def main() -> None:
         "--web", action="store_true",
         help=f"serve a live transcript page on port {WEB_PORT}",
     )
+    parser.add_argument(
+        "--translate", metavar="LANGUAGE", default=os.environ.get("TARGET_LANGUAGE"),
+        help="also translate the transcript, e.g. 'English' or 'Dutch' "
+             "(default: $TARGET_LANGUAGE)",
+    )
     args = parser.parse_args()
 
     if args.web:
         start_web_server()
 
     client = Mistral(api_key=os.environ["MISTRAL_API_KEY"])
-    transcript_path = f"transcript_{datetime.date.today().isoformat()}.txt"
+    translator = LiveTranslator(client, args.translate or "")
+    date = datetime.date.today().isoformat()
+    transcript_path = f"transcript_{date}.txt"
+    translation_path = f"transcript_{date}.{args.translate}.txt"
     final_text = []
 
     if args.stream:
@@ -260,6 +366,7 @@ async def main() -> None:
                     print(event.text, end="", flush=True)
                     emit(event.text)
                     final_text.append(event.text)
+                    translator.add(event.text)
                 elif isinstance(event, TranscriptionStreamDone):
                     print("\n\n--- Session ended ---")
                     emit("\n\n--- Session ended ---")
@@ -273,10 +380,16 @@ async def main() -> None:
         if procs:
             for p in procs:
                 p.terminate()
+        await translator.flush()
 
     with open(transcript_path, "w", encoding="utf-8") as f:
         f.write("".join(final_text))
     print(f"\nTranscript saved to {transcript_path}")
+
+    if args.translate and translation_log:
+        with open(translation_path, "w", encoding="utf-8") as f:
+            f.write("".join(translation_log))
+        print(f"Translation saved to {translation_path}")
 
 
 if __name__ == "__main__":
