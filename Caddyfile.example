@@ -1,0 +1,8 @@
+# Example Caddy site block for reverse-proxying the transcriber.
+# flush_interval -1 disables response buffering so Server-Sent Events
+# reach the browser immediately instead of arriving in bursts.
+kerk.example.com {
+	reverse_proxy transcriber:8765 {
+		flush_interval -1
+	}
+}

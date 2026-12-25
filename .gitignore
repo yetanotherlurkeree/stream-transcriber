@@ -1,0 +1,4 @@
+.env
+transcripts/
+transcript_*.txt
+__pycache__/

@@ -1,0 +1,20 @@
+services:
+  transcriber:
+    build: .
+    container_name: transcriber
+    networks: [web-net]
+    environment:
+      MISTRAL_API_KEY: ${MISTRAL_API_KEY}
+    volumes:
+      - ./transcripts:/transcripts
+    # Deliberately no restart policy: run only during a service,
+    # start and stop it manually or with a host cron/systemd timer.
+    restart: "no"
+    command:
+      - --stream
+      - ${STREAM_URL:?Set STREAM_URL in .env}
+      - --web
+
+networks:
+  web-net:
+    external: true
